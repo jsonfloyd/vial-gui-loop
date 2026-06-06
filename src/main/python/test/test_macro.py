@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 import unittest
+import json
 
 from protocol.dummy_keyboard import DummyKeyboard
 from keycodes.keycodes import Keycode, recreate_keyboard_keycodes
@@ -137,6 +138,15 @@ class TestMacro(unittest.TestCase):
         data = kb.macro_serialize(macro)
         self.assertEqual(kb.macro_deserialize(data), macro)
 
+    def test_macros_deserialize_keeps_rand_delay_zero_bytes_in_single_macro(self):
+        kb = DummyKeyboard(None)
+        kb.vial_protocol = 2
+        original = [ActionLoopStart(), ActionTap(["KC_F1"]), ActionRandDelay(90, 121), ActionLoopEnd()]
+        kb.macro = kb.macros_serialize([original] + [[] for _ in range(kb.macro_count - 1)])
+        decoded = kb.macros_deserialize(kb.macro)
+        self.assertEqual(decoded[0], original)
+        self.assertEqual(decoded[1], [])
+
     def test_invalid_loop_validation(self):
         kb = DummyKeyboard(None)
         kb.vial_protocol = 2
@@ -166,6 +176,68 @@ class TestMacro(unittest.TestCase):
         data = kb.macro_serialize(original)
         decoded = kb.macro_deserialize(data)
         self.assertEqual(decoded, original)
+
+    def test_utf8_text_roundtrip(self):
+        kb = DummyKeyboard(None)
+        kb.vial_protocol = 2
+        original = [ActionText("Привіт, макрос")]
+        data = kb.macro_serialize(original)
+        decoded = kb.macro_deserialize(data)
+        self.assertEqual(decoded, original)
+
+    def test_invalid_utf8_text_deserialize_does_not_crash(self):
+        kb = DummyKeyboard(None)
+        kb.vial_protocol = 2
+        decoded = kb.macro_deserialize(b"\xD7")
+        self.assertEqual(decoded, [ActionText("\uFFFD")])
+
+    def test_layout_save_restore_preserves_utf8_macros(self):
+        kb = DummyKeyboard(None)
+        kb.reload(json.loads("""
+        {"name":"test","vendorId":"0x0000","productId":"0x1111","lighting":"none",
+         "matrix":{"rows":1,"cols":1},"layouts":{"keymap":[["0,0"]]}}
+        """))
+        kb.keyboard_id = 123
+        kb.vial_protocol = 2
+        original = [ActionText("Привіт"), ActionTap(["KC_A"]), ActionDelay(12)]
+        kb.macro = kb.macros_serialize([original] + [[] for _ in range(kb.macro_count - 1)])
+
+        saved = kb.save_layout()
+
+        restored = DummyKeyboard(None)
+        restored.reload(json.loads("""
+        {"name":"test","vendorId":"0x0000","productId":"0x1111","lighting":"none",
+         "matrix":{"rows":1,"cols":1},"layouts":{"keymap":[["0,0"]]}}
+        """))
+        restored.keyboard_id = 123
+        restored.vial_protocol = 2
+        restored.restore_layout(saved)
+
+        self.assertEqual(restored.macros_deserialize(restored.macro)[0], original)
+
+    def test_layout_save_restore_preserves_rand_delay_with_zero_bytes(self):
+        kb = DummyKeyboard(None)
+        kb.reload(json.loads("""
+        {"name":"test","vendorId":"0x0000","productId":"0x1111","lighting":"none",
+         "matrix":{"rows":1,"cols":1},"layouts":{"keymap":[["0,0"]]}}
+        """))
+        kb.keyboard_id = 123
+        kb.vial_protocol = 2
+        original = [ActionLoopStart(), ActionTap(["KC_F1"]), ActionRandDelay(90, 121), ActionLoopEnd()]
+        kb.macro = kb.macros_serialize([original] + [[] for _ in range(kb.macro_count - 1)])
+
+        saved = kb.save_layout()
+
+        restored = DummyKeyboard(None)
+        restored.reload(json.loads("""
+        {"name":"test","vendorId":"0x0000","productId":"0x1111","lighting":"none",
+         "matrix":{"rows":1,"cols":1},"layouts":{"keymap":[["0,0"]]}}
+        """))
+        restored.keyboard_id = 123
+        restored.vial_protocol = 2
+        restored.restore_layout(saved)
+
+        self.assertEqual(restored.macros_deserialize(restored.macro)[0], original)
 
     def test_twobyte_keycodes(self):
         kb = DummyKeyboard(None)

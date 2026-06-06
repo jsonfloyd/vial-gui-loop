@@ -12,6 +12,71 @@ from unlocker import Unlocker
 from util import chunks
 
 
+def append_text_byte(sequence, value):
+    if len(sequence) > 0 and isinstance(sequence[-1], bytearray):
+        sequence[-1].append(value)
+    else:
+        sequence.append(bytearray([value]))
+
+
+def decode_text_chunk(chunk):
+    try:
+        return bytes(chunk).decode("utf-8")
+    except UnicodeDecodeError:
+        # Old or truncated macro buffers can contain partial UTF-8 text.
+        # Keep the macro editor usable and surface corruption as replacement chars.
+        return bytes(chunk).decode("utf-8", errors="replace")
+
+
+def macro_action_length_v1(data, offset):
+    if data[offset] in [SS_TAP_CODE, SS_DOWN_CODE, SS_UP_CODE] and offset + 1 < len(data):
+        return 2
+    return 1
+
+
+def macro_action_length_v2(data, offset):
+    if data[offset] != SS_QMK_PREFIX or offset + 1 >= len(data):
+        return 1
+
+    act = data[offset + 1]
+    if act in [SS_TAP_CODE, SS_DOWN_CODE, SS_UP_CODE]:
+        return 3 if offset + 2 < len(data) else 1
+    if act in [VIAL_MACRO_EXT_TAP, VIAL_MACRO_EXT_DOWN, VIAL_MACRO_EXT_UP]:
+        return 4 if offset + 3 < len(data) else 1
+    if act == SS_DELAY_CODE:
+        return 4 if offset + 3 < len(data) else 1
+    if act in [SS_LOOP_START_CODE, SS_LOOP_END_CODE]:
+        return 2
+    if act == SS_RAND_DELAY_CODE:
+        return 6 if offset + 5 < len(data) else 1
+
+    # Malformed or unknown control sequence. Match deserializer behavior and
+    # skip the prefix + opcode as a best effort.
+    return 2
+
+
+def split_macro_buffer(data, macro_count, vial_protocol):
+    macros = []
+    start = 0
+    offset = 0
+    action_length = macro_action_length_v2 if vial_protocol >= VIAL_PROTOCOL_ADVANCED_MACROS else macro_action_length_v1
+
+    while offset < len(data) and len(macros) < macro_count:
+        if data[offset] == 0:
+            macros.append(bytes(data[start:offset]))
+            offset += 1
+            start = offset
+            continue
+        offset += action_length(data, offset)
+
+    if len(macros) < macro_count and start < len(data):
+        macros.append(bytes(data[start:offset]))
+
+    if len(macros) < macro_count:
+        macros += [b""] * (macro_count - len(macros))
+    return macros[:macro_count]
+
+
 def macro_deserialize_v1(data):
     """
     Deserialize a single macro, protocol version 1
@@ -34,16 +99,11 @@ def macro_deserialize_v1(data):
             data.pop(0)
             data.pop(0)
         else:
-            # append to previous string if it is a string, otherwise create a new entry
-            ch = chr(data[0])
-            if len(sequence) > 0 and isinstance(sequence[-1], str):
-                sequence[-1] += ch
-            else:
-                sequence.append(ch)
+            append_text_byte(sequence, data[0])
             data.pop(0)
     for s in sequence:
-        if isinstance(s, str):
-            out.append(ActionText(s))
+        if isinstance(s, bytearray):
+            out.append(ActionText(decode_text_chunk(s)))
         else:
             keycodes = s[1]
             cls = {SS_TAP_CODE: ActionTap, SS_DOWN_CODE: ActionDown, SS_UP_CODE: ActionUp}[s[0]]
@@ -120,17 +180,12 @@ def macro_deserialize_v2(data):
                 data.pop(0)
                 data.pop(0)
         else:
-            # append to previous string if it is a string, otherwise create a new entry
-            ch = chr(data[0])
-            if len(sequence) > 0 and isinstance(sequence[-1], str):
-                sequence[-1] += ch
-            else:
-                sequence.append(ch)
+            append_text_byte(sequence, data[0])
             data.pop(0)
     for s in sequence:
 
-        if isinstance(s, str):
-            out.append(ActionText(s))
+        if isinstance(s, bytearray):
+            out.append(ActionText(decode_text_chunk(s)))
         else:
             args = None
             if s[0] in [SS_TAP_CODE, SS_DOWN_CODE, SS_UP_CODE]:
@@ -195,12 +250,8 @@ class ProtocolMacro(BaseProtocol):
                 sz = min(BUFFER_FETCH_CHUNK, self.macro_memory - x)
                 data = self.usb_send(self.dev, struct.pack(">BHB", CMD_VIA_MACRO_GET_BUFFER, x, sz), retries=20)
                 self.macro += data[4:4 + sz]
-                if self.macro.count(b"\x00") > self.macro_count:
-                    break
-            # macros are stored as NUL-separated strings, so let's clean up the buffer
-            # ensuring we only get macro_count strings after we split by NUL
-            macros = self.macro.split(b"\x00") + [b""] * self.macro_count
-            self.macro = b"\x00".join(macros[:self.macro_count]) + b"\x00"
+            macros = split_macro_buffer(self.macro, self.macro_count, self.vial_protocol)
+            self.macro = b"\x00".join(macros) + b"\x00"
 
     def reload_macros(self):
         """ Loads macro information from the keyboard """
@@ -240,8 +291,7 @@ class ProtocolMacro(BaseProtocol):
         if len(full_macro) < self.macro_count:
             full_macro += [[] for x in range(self.macro_count - len(full_macro))]
         full_macro = full_macro[:self.macro_count]
-        # TODO: log a warning if macro is cutoff
-        data = self.macros_serialize(full_macro)[0:self.macro_memory]
+        data = self.macros_serialize_bounded(full_macro, self.macro_memory)
         if data != self.macro:
             Unlocker.unlock(self)
             self.set_macro(data)
@@ -273,12 +323,30 @@ class ProtocolMacro(BaseProtocol):
         out = [self.macro_serialize(macro) for macro in macros]
         return b"\x00".join(out) + b"\x00"
 
+    def macros_serialize_bounded(self, macros, max_bytes):
+        """
+        Serialize macros while preserving action boundaries.
+        Macros that do not fit are stored as empty macros instead of slicing bytes mid-action.
+        """
+        if len(macros) != self.macro_count:
+            raise RuntimeError("expected array with {} macros, got {} macros".format(self.macro_count, len(macros)))
+        if max_bytes < self.macro_count:
+            raise RuntimeError("macro buffer is too small: got {} need at least {}".format(max_bytes, self.macro_count))
+
+        serialized = [self.macro_serialize(macro) for macro in macros]
+        budget = max_bytes - self.macro_count
+        bounded = []
+        for macro in serialized:
+            if len(macro) <= budget:
+                bounded.append(macro)
+                budget -= len(macro)
+            else:
+                bounded.append(b"")
+        return b"\x00".join(bounded) + b"\x00"
+
     def macros_deserialize(self, data):
         """
         Deserialize a list of macros
         """
-        macros = data.split(b"\x00")
-        if len(macros) < self.macro_count:
-            macros += [b""] * (self.macro_count - len(macros))
-        macros = macros[:self.macro_count]
+        macros = split_macro_buffer(data, self.macro_count, self.vial_protocol)
         return [self.macro_deserialize(x) for x in macros]

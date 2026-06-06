@@ -14,6 +14,9 @@ class BasicEditor(QVBoxLayout):
     def rebuild(self, device):
         self.device = device
 
+    def dialog_parent(self):
+        return self.parentWidget()
+
     def on_container_clicked(self):
         pass
 

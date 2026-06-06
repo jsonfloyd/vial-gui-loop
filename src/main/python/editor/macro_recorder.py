@@ -94,10 +94,11 @@ class MacroRecorder(BasicEditor):
         self.on_change()
 
     def update_tab_titles(self):
-        macros = self.keyboard.macro.split(b"\x00")
+        macros = self.keyboard.macros_deserialize(self.keyboard.macro)
         for x, w in enumerate(self.macro_tab_w[:self.keyboard.macro_count]):
             title = "M{}".format(x)
-            if macros[x] != self.serialize_macro_unchecked(self.macro_tabs[x].actions()):
+            serialized = self.serialize_macro_unchecked(self.macro_tabs[x].actions())
+            if self.keyboard.macro_deserialize(serialized) != macros[x]:
                 title += "*"
             self.tabs.setTabText(x, title)
 
@@ -183,7 +184,7 @@ class MacroRecorder(BasicEditor):
         try:
             self.keyboard.validate_macros(macros)
         except RuntimeError as e:
-            QMessageBox.warning(self, "", str(e))
+            QMessageBox.warning(self.dialog_parent(), "", str(e))
             return
 
         Unlocker.unlock(self.device.keyboard)

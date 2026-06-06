@@ -151,7 +151,7 @@ class MacroTab(QVBoxLayout):
                         obj.restore(act)
                         self.add_action(actionUI(self.container, obj))
             except (ValueError, RuntimeError) as e:
-                QMessageBox.warning(self.parent.parent, "", "Invalid macro format: {}".format(e))
+                QMessageBox.warning(self.parent.parentWidget(), "", "Invalid macro format: {}".format(e))
 
     def on_change(self):
         self.changed.emit()
